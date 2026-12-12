@@ -22,7 +22,7 @@ end
 // GUIDE_WANTS: the quests the guide's live step hands in.
 const SETUP = `
 Polestar.ItemDB.Quest = function(q)
-	if q == 783 or q == 784 then return { id = q, name = "Quest " .. q, choices = { 101, 102, 103 }, rewards = {} } end
+	if q == 783 or q == 784 or q == 785 then return { id = q, name = "Quest " .. q, choices = { 101, 102, 103 }, rewards = {} } end
 end
 GUIDE_WANTS = { [783] = true }
 local wants = Polestar.Engine.WantsQuest
@@ -201,4 +201,69 @@ test('auto-pick frames nothing while an item is not known yet', () => {
 Polestar.Set("qol.rewardAutoPick", true)
 emit({ best = Polestar.QoL.Rewards.BestOf({ 101, 999 }) or false })`);
 	assert.equal(r.best, false);
+});
+
+// A guide whose live step (1) hands in 783 at NPC 197; the steps after it.
+function ahead(steps) {
+	return `
+local E = Polestar.Engine
+local STEPS = { { goals = { { t = "turnin", quest = 783, npc = 197 } } }, ${steps} }
+-- The fake guide only for the call: the guide window reads the real one.
+local function inGuide(fn, ...)
+	local guide, index = E.GetGuide, E.GetStepIndex
+	E.GetGuide = function() return { steps = STEPS } end
+	E.GetStepIndex = function() return 1 end
+	local r = fn(...)
+	E.GetGuide, E.GetStepIndex = guide, index
+	return r
+end
+w.onQuest(783, {}); w.onQuest(784, {}); w.onQuest(785, {})
+local GOAL = { t = "turnin", quest = 783, npc = 197, status = "active" }
+local function quests()
+	local out = { n = 0 }
+	for _, e in ipairs(inGuide(Polestar.UI.GearPick.AheadOf, GOAL) or {}) do out[#out + 1] = e.quest; out.n = #out end
+	return out
+end`;
+}
+
+test('the live turn-in row shows the choices of the next hand-ins at the same NPC', () => {
+	const r = run(`${ahead(`
+		{ goals = { { t = "goto" }, { t = "turnin", quest = 784, npc = 197 } } },
+		{ goals = { { t = "accept", quest = 786, npc = 197 } } },
+		{ goals = { { t = "turnin", quest = 785, npc = 197 } } },`)}
+local GP = Polestar.UI.GearPick
+local row = Polestar.CreateFrameUnder("Frame")
+inGuide(GP.Paint, row, GOAL)
+local own = GP.Measure(row, 200, 10, row)
+local box = row.psRewardAhead
+local s = box.Strips[2]
+s.Buttons[1]:GetScript("OnClick")(s.Buttons[1])
+emit({ quests = quests(), shown = box:IsShown(), count = box.psCount, h = own,
+	title = box.Strips[1].Title:GetText(), picked = Polestar.QoL.RewardPicks.Get(785) or false })`);
+	assert.deepEqual([r.quests[1], r.quests[2], r.quests.n], [784, 785, 2]);
+	assert.equal(r.shown, true);
+	assert.equal(r.count, 2, 'one strip per quest');
+	assert.ok(r.h > 10 + 2 * 20, 'the strips take room in the row');
+	assert.match(r.title, /Next here/);
+	assert.equal(r.picked, 101, 'a click there chooses ahead for that quest');
+});
+
+test('a goal elsewhere ends the run of steps at the NPC', () => {
+	const r = run(`${ahead(`
+		{ goals = { { t = "kill", npc = 300 } } },
+		{ goals = { { t = "turnin", quest = 784, npc = 197 } } },`)}
+emit({ quests = quests() })`);
+	assert.equal(r.quests.n, 0);
+});
+
+test('a hand-in at another NPC, or of a quest not in the log, shows nothing ahead', () => {
+	const r = run(`${ahead(`
+		{ goals = { { t = "turnin", quest = 787, npc = 197 } } },
+		{ goals = { { t = "turnin", quest = 784, npc = 198 } } },`)}
+local GP = Polestar.UI.GearPick
+local row = Polestar.CreateFrameUnder("Frame")
+inGuide(GP.Paint, row, GOAL)
+emit({ quests = quests(), box = row.psRewardAhead and row.psRewardAhead:IsShown() or false })`);
+	assert.equal(r.quests.n, 0);
+	assert.equal(r.box, false);
 });

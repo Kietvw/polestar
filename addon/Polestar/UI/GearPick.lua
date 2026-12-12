@@ -27,6 +27,16 @@
 -- the chosen one lets it go, a modified click links the item. The strip
 -- shows with gear advice off too, without the arrows.
 --
+-- The game opens an NPC's next reward panel by itself right after a turn-in
+-- there, too fast to choose then. So the live turn-in row also shows a strip,
+-- named for its quest, for each hand-in at the same NPC in the steps right
+-- after the live one (ahead: up to AHEAD steps, while every goal in them is at
+-- that NPC or a note or goto), when the quest is in the log and offers two or
+-- more choices:
+--
+--   Next here, The Fallen Outpost
+--   [ ][$][ ]  Auto-pick: Ancestral Boots
+--
 -- GuideFrame calls the two hooks for every goal row (agreed with the UI owner):
 --   UI.GearPick.Paint(row, goal)                -- after the row's subline is set
 --   UI.GearPick.Measure(row, width, h, above)   -- -> h, above (unchanged when hidden)
@@ -37,7 +47,7 @@
 local ADDON, ns = ...
 local UI, Theme, W = ns.UI, ns.Theme, ns.Widgets
 local L = ns.L
-local type, floor, max, ipairs, pcall = type, math.floor, math.max, ipairs, pcall
+local type, floor, max, ipairs, pcall, format = type, math.floor, math.max, ipairs, pcall, string.format
 
 local GP = {}
 UI.GearPick = GP
@@ -50,6 +60,8 @@ local STRIP = 20  -- a choice icon
 local STRIP_GAP = 4
 local STRIP_RING = 2
 local STRIP_BADGE = 12 -- the panel's badges, scaled to the icon
+local AHEAD = 6 -- steps looked at after the live one for hand-ins at the same NPC
+local TITLE_H = 14 -- the quest's name over a strip for a hand-in ahead
 
 local function pickFor(goal)
 	local Gear = ns.Gear
@@ -162,11 +174,11 @@ end
 GP.ChoicesFor = choicesFor
 
 -- itemID -> true for the choices Gear calls an upgrade (gear advice on).
-local function upgradesOf(goal)
+local function upgradesOf(quest)
 	local out = {}
 	local Gear = ns.Gear
 	if not (Gear and Gear.QuestPick and Gear.IsEnabled() and ns.Get("gear.rewards")) then return out end
-	local pick = Gear.QuestPick(goal.quest)
+	local pick = Gear.QuestPick(quest)
 	for _, c in ipairs(pick and pick.choices or {}) do
 		if c.id and c.upgrade and (c.delta or 0) > 0 then out[c.id] = true end
 	end
@@ -292,16 +304,21 @@ local function choiceButton(s, i)
 	return b
 end
 
-local function stripOf(row)
-	local s = row.psRewardChoices
-	if s then return s end
-	s = CreateFrame("Frame", nil, row)
+local function newStrip(parent)
+	local s = CreateFrame("Frame", nil, parent)
 	s:SetHeight(STRIP + 2 * STRIP_RING)
 	s.Buttons = {}
 	s.Text = W.Text(s, "small", "textMuted")
 	s.Text:SetJustifyH("LEFT")
 	s.Text:SetWordWrap(false)
 	s:Hide()
+	return s
+end
+
+local function stripOf(row)
+	local s = row.psRewardChoices
+	if s then return s end
+	s = newStrip(row)
 	row.psRewardChoices = s
 	return s
 end
@@ -314,18 +331,16 @@ local function hideStrip(row)
 	end
 end
 
-local function paintStrip(row, goal)
-	local list = choicesFor(goal)
-	if not list then return hideStrip(row) end
-	local s = stripOf(row)
-	local chosen = ns.QoL.RewardPicks.Get(goal.quest)
+-- Paint strip `s` with `quest`'s reward choices `list`.
+local function fillStrip(s, quest, list)
+	local chosen = ns.QoL.RewardPicks.Get(quest)
 	-- No choice made: the one auto-pick would take wears the same frame.
 	local auto = not chosen and autoPickOf(list) or nil
 	local framed = chosen or auto
-	local up, dear = upgradesOf(goal), dearestOf(list)
+	local up, dear = upgradesOf(quest), dearestOf(list)
 	for i, id in ipairs(list) do
 		local b = choiceButton(s, i)
-		b.psItem, b.psQuest, b.psChosen = id, goal.quest, chosen == id
+		b.psItem, b.psQuest, b.psChosen = id, quest, chosen == id
 		b.Icon:SetTexture(itemIcon(id))
 		-- A choice made: the others step back.
 		b.Icon:SetDesaturated(chosen ~= nil and chosen ~= id)
@@ -349,21 +364,141 @@ local function paintStrip(row, goal)
 	s:Show()
 end
 
+local function paintStrip(row, goal)
+	local list = choicesFor(goal)
+	if not list then return hideStrip(row) end
+	fillStrip(stripOf(row), goal.quest, list)
+end
+
+-- Whether `g` is done with the NPC (or object) of `goal`.
+local function sameGiver(g, goal)
+	if goal.npc then return g.npc == goal.npc end
+	if goal.object then return g.object == goal.object end
+	return goal.npcName ~= nil and g.npcName == goal.npcName
+end
+
+-- The quests handed in at `goal`'s NPC in the steps right after the live
+-- one, that offer two or more choices: { { quest, list }, ... } or nil.
+-- The steps are read while every goal in them is at that NPC, or a note or
+-- goto (often the NPC's own point); a goal elsewhere ends the run.
+local function aheadOf(goal)
+	if not (picks() and goal.t == "turnin" and goal.quest) then return nil end
+	if goal.status == "done" or goal.status == "skipped" then return nil end
+	if not (goal.npc or goal.object or goal.npcName) then return nil end
+	local E = ns.Engine
+	local G = E and E.GetGuide and E.GetGuide()
+	local cur = E and E.GetStepIndex and E.GetStepIndex()
+	local steps = G and G.steps
+	if not (steps and type(cur) == "number" and steps[cur]) then return nil end
+	local seen = {}
+	for _, g in ipairs(steps[cur].goals or {}) do
+		if g.quest then seen[g.quest] = true end
+	end
+	local out
+	for i = cur + 1, math.min(#steps, cur + AHEAD) do
+		for _, g in ipairs(steps[i].goals or {}) do
+			if sameGiver(g, goal) then
+				local q = g.quest
+				if g.t == "turnin" and q and not seen[q] and ns.Compat.IsOnQuest(q) then
+					seen[q] = true
+					local list = picks().Choices(q)
+					if list and #list >= 2 then
+						out = out or {}
+						out[#out + 1] = { quest = q, list = list }
+					end
+				end
+			elseif g.t ~= "note" and g.t ~= "goto" then
+				return out
+			end
+		end
+	end
+	return out
+end
+GP.AheadOf = aheadOf
+
+local function aheadBox(row)
+	local box = row.psRewardAhead
+	if box then return box end
+	box = CreateFrame("Frame", nil, row)
+	box.Strips = {}
+	box:Hide()
+	row.psRewardAhead = box
+	return box
+end
+
+local function hideAhead(row)
+	local box = row.psRewardAhead
+	if box then
+		box.psCount = nil
+		box:Hide()
+	end
+end
+
+local function paintAhead(row, goal)
+	local list = aheadOf(goal)
+	if not list then return hideAhead(row) end
+	local box = aheadBox(row)
+	for k, e in ipairs(list) do
+		local s = box.Strips[k]
+		if not s then
+			s = newStrip(box)
+			s.Title = W.Text(s, "small", "textDim")
+			s.Title:SetJustifyH("LEFT")
+			s.Title:SetWordWrap(false)
+			box.Strips[k] = s
+		end
+		s.Title:SetText(format(L["Next here, %s"], UI.QuestTitle(e.quest) or ("#" .. e.quest)))
+		fillStrip(s, e.quest, e.list)
+	end
+	for k = #list + 1, #box.Strips do
+		box.Strips[k].psCount = nil
+		box.Strips[k]:Hide()
+	end
+	box.psCount = #list
+	box:Show()
+end
+
+local function layoutStrip(s, width)
+	local x = STRIP_RING + s.psCount * (STRIP + STRIP_GAP) + 4
+	s.Text:ClearAllPoints()
+	s.Text:SetPoint("LEFT", s, "LEFT", x, 0)
+	s.Text:SetWidth(max(20, width - x))
+end
+
 local function measureStrip(row, width, h, above)
 	local s = row.psRewardChoices
 	if not (s and s:IsShown() and s.psCount) then return h, above end
 	s:ClearAllPoints()
 	s:SetPoint("TOPLEFT", above, "BOTTOMLEFT", 0, -GAP)
 	s:SetWidth(width)
-	local x = STRIP_RING + s.psCount * (STRIP + STRIP_GAP) + 4
-	s.Text:ClearAllPoints()
-	s.Text:SetPoint("LEFT", s, "LEFT", x, 0)
-	s.Text:SetWidth(max(20, width - x))
+	layoutStrip(s, width)
 	return h + GAP + STRIP + 2 * STRIP_RING, s
+end
+
+local function measureAhead(row, width, h, above)
+	local box = row.psRewardAhead
+	if not (box and box:IsShown() and box.psCount) then return h, above end
+	local each = TITLE_H + STRIP + 2 * STRIP_RING
+	box:ClearAllPoints()
+	box:SetPoint("TOPLEFT", above, "BOTTOMLEFT", 0, -GAP)
+	box:SetWidth(width)
+	box:SetHeight(box.psCount * each + (box.psCount - 1) * GAP)
+	for k = 1, box.psCount do
+		local s = box.Strips[k]
+		s:ClearAllPoints()
+		s:SetPoint("TOPLEFT", box, "TOPLEFT", 0, -((k - 1) * (each + GAP) + TITLE_H))
+		s:SetWidth(width)
+		s.Title:ClearAllPoints()
+		s.Title:SetPoint("BOTTOMLEFT", s, "TOPLEFT", 0, 1)
+		s.Title:SetWidth(width)
+		layoutStrip(s, width)
+	end
+	return h + GAP + box:GetHeight(), box
 end
 
 function GP.Paint(row, goal)
 	paintStrip(row, goal)
+	paintAhead(row, goal)
 	GP.PaintPick(row, goal)
 end
 
@@ -403,7 +538,8 @@ end
 
 function GP.Measure(row, width, h, above)
 	h, above = GP.MeasurePick(row, width, h, above)
-	return measureStrip(row, width, h, above)
+	h, above = measureStrip(row, width, h, above)
+	return measureAhead(row, width, h, above)
 end
 
 function GP.MeasurePick(row, width, h, above)

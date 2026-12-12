@@ -9,5 +9,8 @@ section: players
   the same frame ("Auto-pick: ...") until you choose another. When auto turn-in hands the quest in, it takes that reward
   instead of stopping at the panel; otherwise the panel opens with it
   selected. The choice never makes Polestar hand in a quest it would not
-  have. "Choose rewards in the guide" (Questing > Rewards & gear, on by
+  have. When the next steps hand in more quests at the same quest giver,
+  their rewards show under the current turn-in too ("Next here, ..."), so
+  you can choose before the game opens their reward panels one after the
+  other. "Choose rewards in the guide" (Questing > Rewards & gear, on by
   default) turns it off.
